@@ -30,3 +30,6 @@ CLAUDE.md
 CLAUDE.local.md
 .claude/
 __pycache__/
+
+# Hegel property-test example database (local)
+.hegel/

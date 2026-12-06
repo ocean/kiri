@@ -81,3 +81,7 @@ build-test-routes = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+hegeltest = "0.54.3"
+url = "2.5.9"

@@ -23,3 +23,6 @@ ruzstd = "0.9"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+hegeltest = "0.54.3"

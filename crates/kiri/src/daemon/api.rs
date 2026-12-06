@@ -11718,3 +11718,75 @@ mod ps_port_filter_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Property-based tests (Hegel) for where a container's labels come from:
+/// Kiri acts on its own `dev.kiri.*` labels (Kubernetes, domains, machines,
+/// builders), so an image must never be able to supply them, and a
+/// container talking to the engine must not set the host-only ones
+/// (GHSA-q347-3wq8-4r56).
+#[cfg(test)]
+mod label_props {
+    use super::{Caller, is_host_only_control_label, is_image_reserved_label, merge_labels, sanitize_request_labels};
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use serde_json::{Map, Value, json};
+
+    /// Label keys, with Kiri's and Compose's next to look-alikes and case
+    /// variants.
+    const KEYS: &[&str] = &[
+        "dev.kiri.k8s", "DEV.KIRI.K8S", "Dev.Kiri.K8s", "dev.kiri.k8s.port", "dev.kiri.k8s.config", "dev.kiri.domain",
+        "Dev.Kiri.Domain", "dev.kiri.http.port", "dev.kiri.machine", "dev.kiri.builder", "dev.kiri.builder.x", "dev.kiri",
+        "dev.kiri.", "DEV.KIRI", "dev.kirix", "dev.kiri-k8s", "com.docker.compose.project", "com.docker.compose.service",
+        "Com.Docker.Compose.Project", "com.docker.compose", "com.docker.composex", "org.opencontainers.image.title", "app",
+        " dev.kiri.k8s", "dev.kiri.k8s ",
+    ];
+
+    /// The keys the engine reads to decide what Kiri does for a container.
+    const ACTED_ON: &[&str] = &[
+        "dev.kiri.k8s", "dev.kiri.k8s.port", "dev.kiri.k8s.config", "dev.kiri.domain", "dev.kiri.http.port",
+        "dev.kiri.machine", "dev.kiri.builder", "com.docker.compose.project", "com.docker.compose.service",
+    ];
+
+    fn labels(tc: &TestCase, tag: &str) -> Value {
+        let keys: Vec<&str> = tc.draw(gs::vecs(gs::sampled_from(KEYS)).max_size(8));
+        Value::Object(keys.iter().map(|k| ((*k).to_owned(), json!(format!("{tag}:{k}")))).collect::<Map<_, _>>())
+    }
+
+    fn caller(tc: &TestCase) -> Caller {
+        match tc.draw(gs::integers::<u8>().max_value(2)) {
+            0 => Caller::Host,
+            1 => Caller::Container,
+            _ => Caller::Wsl("ubuntu".into()),
+        }
+    }
+
+    #[hegel::test(test_cases = 3000)]
+    fn kiri_labels_never_come_from_the_image(tc: TestCase) {
+        let image = labels(&tc, "image");
+        let body = if tc.draw(gs::booleans()) { labels(&tc, "request") } else { Value::Null };
+        let who = caller(&tc);
+        let image_cfg = json!({"config": {"Labels": image}});
+        let request = sanitize_request_labels(&body, &who);
+        let merged = merge_labels(&image_cfg, &request);
+        let Some(merged) = merged.as_object() else { return };
+        for (k, v) in merged {
+            let from_image = v.as_str().is_some_and(|v| v.starts_with("image:"));
+            if from_image {
+                assert!(!is_image_reserved_label(k), "image supplied reserved label {k:?}: {merged:?}");
+                assert!(!ACTED_ON.contains(&k.as_str()), "image supplied acted-on label {k:?}: {merged:?}");
+            }
+            if who != Caller::Host {
+                assert!(!is_host_only_control_label(k), "{who:?} set host-only label {k:?}: {merged:?}");
+            }
+        }
+        // Ordinary image labels are kept, as in Docker, unless the request sets them.
+        if let Some(img) = image.as_object() {
+            for (k, v) in img.iter().filter(|(k, _)| !is_image_reserved_label(k)) {
+                let overridden = request.as_object().is_some_and(|r| r.contains_key(k));
+                if !overridden {
+                    assert_eq!(merged.get(k), Some(v), "ordinary image label {k:?} lost");
+                }
+            }
+        }
+    }
+}

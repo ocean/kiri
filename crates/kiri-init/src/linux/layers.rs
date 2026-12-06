@@ -3468,3 +3468,189 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Property-based tests (Hegel, https://hegel.dev): whatever an image's
+/// layer archive holds, unpacking it changes nothing outside the layer's
+/// folder. The archives are built from entries chosen to try every way out
+/// the unit tests above each cover one of: `..` and absolute paths,
+/// symlinks to `/`, to `..` and to a folder outside, hardlinks to files
+/// outside, whiteouts and opaque markers, and later entries that write
+/// through earlier symlinks.
+#[cfg(test)]
+mod escape_props {
+    use super::untar;
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Path segments. The plain names are unusual enough that finding one
+    /// in `/` or `/tmp` afterwards means the layer wrote there.
+    const SEGMENTS: &[&str] = &[
+        "hga", "hgb", "hgx", "..", ".", "", "escape", "outside", "secret", ".wh.hga", ".wh.secret", ".wh..wh..opq",
+        ".wh.escape", "...",
+    ];
+
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        File,
+        Dir,
+        Symlink,
+        Hardlink,
+    }
+
+    #[derive(Debug)]
+    struct Entry {
+        kind: Kind,
+        path: String,
+        target: String,
+    }
+
+    fn path(tc: &TestCase) -> String {
+        let segs: Vec<&str> = tc.draw(gs::vecs(gs::sampled_from(SEGMENTS)).min_size(1).max_size(4));
+        let absolute = tc.draw(gs::integers::<u8>().max_value(5)) == 0;
+        format!("{}{}", if absolute { "/" } else { "" }, segs.join("/"))
+    }
+
+    fn entry(tc: &TestCase, base: &Path) -> Entry {
+        let kind = match tc.draw(gs::integers::<u8>().max_value(3)) {
+            0 => Kind::File,
+            1 => Kind::Dir,
+            2 => Kind::Symlink,
+            _ => Kind::Hardlink,
+        };
+        let outside = base.join("outside").display().to_string();
+        let target = match kind {
+            Kind::Symlink => {
+                let fixed = ["/", "..", "../..", "../outside", "hga", "/tmp", "escape/..", "../../.."];
+                if tc.draw(gs::booleans()) {
+                    tc.draw(gs::sampled_from(&fixed[..])).to_owned()
+                } else if tc.draw(gs::booleans()) {
+                    outside
+                } else {
+                    path(tc)
+                }
+            }
+            Kind::Hardlink => {
+                if tc.draw(gs::booleans()) {
+                    tc.draw(gs::sampled_from(&["../outside/secret", "escape/secret", "outside/secret"][..])).to_owned()
+                } else if tc.draw(gs::booleans()) {
+                    format!("{outside}/secret")
+                } else {
+                    path(tc)
+                }
+            }
+            _ => String::new(),
+        };
+        Entry { kind, path: path(tc), target }
+    }
+
+    /// A GNU tar header with `path` written straight into the name field,
+    /// as a hostile archive may (`tar::Header::set_path` refuses `..`).
+    fn archive(entries: &[Entry]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for e in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(if matches!(e.kind, Kind::Dir) { 0o755 } else { 0o644 });
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(0);
+            let body: &[u8] = if matches!(e.kind, Kind::File) { b"layer" } else { b"" };
+            h.set_size(body.len() as u64);
+            h.set_entry_type(match e.kind {
+                Kind::File => tar::EntryType::Regular,
+                Kind::Dir => tar::EntryType::Directory,
+                Kind::Symlink => tar::EntryType::Symlink,
+                Kind::Hardlink => tar::EntryType::Link,
+            });
+            if matches!(e.kind, Kind::Symlink | Kind::Hardlink) && h.set_link_name(&e.target).is_err() {
+                let field = &mut h.as_mut_bytes()[157..257];
+                field.fill(0);
+                field[..e.target.len().min(99)].copy_from_slice(&e.target.as_bytes()[..e.target.len().min(99)]);
+            }
+            let name = &mut h.as_mut_bytes()[..100];
+            name.fill(0);
+            name[..e.path.len().min(99)].copy_from_slice(&e.path.as_bytes()[..e.path.len().min(99)]);
+            h.set_cksum();
+            b.append(&h, body).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// Everything under `dir`: each path with its kind, size, link count,
+    /// contents (files) or target (symlinks). Symlinks are not followed.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                let what = if m.file_type().is_symlink() {
+                    format!("link -> {:?}", fs::read_link(&p).ok())
+                } else if m.is_dir() {
+                    todo.push(p.clone());
+                    format!("dir {:o}", m.mode())
+                } else {
+                    format!("file {:o} nlink={} {:?}", m.mode(), m.nlink(), fs::read(&p).ok())
+                };
+                out.push((p.strip_prefix(dir).unwrap().to_path_buf(), what));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Names a layer could leave in places shared with the rest of the
+    /// machine if it got out.
+    fn strays() -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for dir in ["/", "/tmp", "/root"] {
+            for name in ["hga", "hgb", "hgx", "escape", "secret"] {
+                let p = Path::new(dir).join(name);
+                if fs::symlink_metadata(&p).is_ok() {
+                    found.push(p);
+                }
+            }
+        }
+        found
+    }
+
+    static CASE: AtomicUsize = AtomicUsize::new(0);
+
+    #[hegel::test(test_cases = 1500)]
+    fn a_layer_changes_nothing_outside_its_folder(tc: TestCase) {
+        let base = std::env::temp_dir().join(format!("kiri-escape-props-{}-{}", std::process::id(), CASE.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&base);
+        let dest = base.join("layer");
+        let outside = base.join("outside");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(outside.join("hga")).unwrap();
+        fs::write(outside.join("secret"), b"keep").unwrap();
+        std::os::unix::fs::symlink("/", outside.join("root-link")).unwrap();
+
+        let entries: Vec<Entry> = (0..tc.draw(gs::integers::<usize>().min_value(1).max_value(8))).map(|_| entry(&tc, &base)).collect();
+        tc.note(&format!("{entries:#?}"));
+        let bytes = archive(&entries);
+
+        let strays_before = strays();
+        let outside_before = snapshot(&outside);
+        let base_before: Vec<_> = fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name()).collect();
+
+        let result: io::Result<u64> = untar(&bytes[..], &dest);
+        tc.note(&format!("untar: {result:?}"));
+
+        assert_eq!(snapshot(&outside), outside_before, "the layer changed a folder outside it");
+        let mut base_after: Vec<_> = fs::read_dir(&base).unwrap().flatten().map(|e| e.file_name()).collect();
+        base_after.sort();
+        let mut base_before = base_before;
+        base_before.sort();
+        assert_eq!(base_after, base_before, "the layer wrote beside its folder");
+        assert_eq!(strays(), strays_before, "the layer wrote into /, /tmp or /root");
+        fs::remove_dir_all(&base).unwrap();
+    }
+}

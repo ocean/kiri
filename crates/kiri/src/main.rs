@@ -132,6 +132,8 @@ mod ui;
 mod star;
 #[allow(dead_code)]
 mod weburl;
+#[cfg(test)]
+mod props;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod tools;
